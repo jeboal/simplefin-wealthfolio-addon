@@ -33,12 +33,28 @@ export async function syncHoldingsAccount(
   api: HostAPI,
   mapping: AccountMapping,
   sfAccount: SfAccount,
-): Promise<{ imported: number; skipped: number; unresolvedSymbols: string[] }> {
+): Promise<{
+  imported: number;
+  skipped: number;
+  unresolvedSymbols: string[];
+  dateAdjustment?: { from: string; to: string };
+}> {
   if (sfAccount.holdings.length === 0) {
     return { imported: 0, skipped: 0, unresolvedSymbols: [] };
   }
 
-  const snapshot = toSnapshotInput(sfAccount);
+  let snapshot = toSnapshotInput(sfAccount);
+  let dateAdjustment: { from: string; to: string } | undefined;
+  const utcToday = new Date().toISOString().slice(0, 10);
+  if (snapshot.date >= utcToday) {
+    // Wealthfolio's accepted snapshot date can lag UTC by one day; translate before its single check.
+    const acceptedDate = new Date(`${utcToday}T00:00:00.000Z`);
+    acceptedDate.setUTCDate(acceptedDate.getUTCDate() - 1);
+    const translatedDate = acceptedDate.toISOString().slice(0, 10);
+    dateAdjustment = { from: snapshot.date, to: translatedDate };
+    snapshot = { ...snapshot, date: translatedDate };
+  }
+
   let check;
   try {
     check = await api.snapshots.checkImport(mapping.wfAccountId, [snapshot]);
@@ -96,7 +112,7 @@ export async function syncHoldingsAccount(
   // full ISO instants elsewhere. A raw `includes` would silently never match
   // if it did the same here, re-importing the same snapshot every run.
   if (check.existingDates.some((d) => toIsoDateOnly(d) === snapshot.date)) {
-    return { imported: 0, skipped: 1, unresolvedSymbols };
+    return { imported: 0, skipped: 1, unresolvedSymbols, dateAdjustment };
   }
 
   let outcome;
@@ -122,5 +138,5 @@ export async function syncHoldingsAccount(
     throw error;
   }
 
-  return { imported: outcome.snapshotsImported, skipped: 0, unresolvedSymbols };
+  return { imported: outcome.snapshotsImported, skipped: 0, unresolvedSymbols, dateAdjustment };
 }

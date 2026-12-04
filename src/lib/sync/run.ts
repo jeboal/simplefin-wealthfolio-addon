@@ -189,7 +189,7 @@ async function syncOne(
   try {
     if (mapping.mode === 'HOLDINGS') {
       operation = 'check and import holdings snapshot';
-      const { imported, skipped, unresolvedSymbols } = await syncHoldingsAccount(
+      const { imported, skipped, unresolvedSymbols, dateAdjustment } = await syncHoldingsAccount(
         api,
         mapping,
         sfAccount,
@@ -206,11 +206,18 @@ async function syncOne(
           duplicates: 0,
           balanceMismatch: balance.mismatch,
           balanceUnchecked: balance.unchecked,
-          warning:
+          warning: [
             unresolvedSymbols.length > 0
               ? `Wealthfolio could not resolve ${unresolvedSymbols.join(', ')} — ` +
                 'those holdings may be priced against the wrong security'
               : null,
+            dateAdjustment
+              ? `Snapshot date adjusted from ${dateAdjustment.from} to ${dateAdjustment.to} ` +
+                'to fit Wealthfolio’s accepted date range'
+              : null,
+          ]
+            .filter((warning): warning is string => warning !== null)
+            .join('; ') || null,
         },
         candidates: [],
       };

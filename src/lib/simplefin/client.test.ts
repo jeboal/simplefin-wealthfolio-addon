@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createMockHost } from '../../test/mockHost';
 import { AUTH_SECRET_KEY, fetchAccounts } from './client';
 
@@ -14,8 +14,43 @@ describe('fetchAccounts', () => {
     const [req] = host.requests;
     expect(req.method).toBe('GET');
     expect(req.auth).toEqual({ type: 'basic', secretKey: AUTH_SECRET_KEY });
+    expect(req).toHaveProperty('timeoutSecs', 20);
     // The credential must never appear in the URL — the host injects it.
     expect(req.url).not.toContain('@');
+  });
+
+  it('records elapsed time and configured timeout when the host rejects the request', async () => {
+    const host = createMockHost();
+    const now = vi.spyOn(performance, 'now').mockReturnValueOnce(100).mockReturnValueOnce(3456.7);
+    const cause = Object.assign(new Error('The operation could not be completed.'), {
+      code: 'ETIMEDOUT',
+    });
+    vi.mocked(host.api.network.request).mockRejectedValueOnce(
+      cause,
+    );
+
+    try {
+      await expect(fetchAccounts(host.api.network, BASE, {})).rejects.toMatchObject({
+        message: expect.stringContaining(
+          'rejected after 3357 ms (configured timeout: 20 seconds)',
+        ),
+        diagnosticDetails: {
+          request: {
+            timeoutSecs: 20,
+            elapsedMs: 3357,
+          },
+          response: null,
+          cause: {
+            name: 'Error',
+            message: 'The operation could not be completed.',
+            code: 'ETIMEDOUT',
+          },
+        },
+        cause,
+      });
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it('builds the documented query parameters', async () => {

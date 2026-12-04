@@ -68,8 +68,14 @@ attempt), generate a fresh one in the SimpleFIN Bridge dashboard.
 addon’s **Diagnostics** tab (or **Local diagnostics** under setup) and expand
 **Request, response, and context** for the latest error. The log keeps the
 latest 20 errors and captures the failing operation, stack, request payload,
-and available host response details; network failures also include
-the Bridge response body. Diagnostics stay in memory on this PC for the
+and available host response details. Requests to SimpleFIN use a 20-second
+host timeout; if the host rejects a request, diagnostics include the elapsed
+time around the broker call and configured timeout. That elapsed time includes
+host-side DNS resolution, while the host's HTTP timeout does not. A `null`
+response means no HTTP response reached the addon. If Wealthfolio replaces the
+transport error with a generic message, the addon cannot determine whether the
+cause was a timeout, DNS/TLS failure, or another connection error. Diagnostics
+stay in memory on this PC for the
 current addon session and are not written to syncable addon storage. Use
 **Save log to this PC** to export them to a local JSON file. Failed requests
 can include account and transaction data; review the file before sharing it.
