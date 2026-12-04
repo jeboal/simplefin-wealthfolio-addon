@@ -1,3 +1,10 @@
+## [1.1.3](https://github.com/christancho/simplefin-wealthfolio-addon/compare/v1.1.2...v1.1.3) (2026-11-30)
+
+
+### Bug Fixes
+
+* derive investment cash from holdings ([0560233](https://github.com/christancho/simplefin-wealthfolio-addon/commit/05602337adb1ae17325326fd48dd9c2244806bb4))
+
 ## [1.1.2](https://github.com/christancho/simplefin-wealthfolio-addon/compare/v1.1.1...v1.1.2) (2026-09-02)
 
 

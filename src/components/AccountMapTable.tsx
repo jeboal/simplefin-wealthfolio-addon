@@ -1,5 +1,5 @@
 import type { Account, HostAPI } from '@wealthfolio/addon-sdk';
-import { cn, formatAmount, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@wealthfolio/ui';
+import { Button, cn, formatAmount, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@wealthfolio/ui';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { Fragment, useState } from 'react';
 import type { AccountMapping, SyncMode } from '../lib/storage/config';
@@ -62,12 +62,30 @@ export function AccountMapTable({
     return mappings.find((m) => m.sfAccountId === sfAccountId);
   }
 
-  /** A Wealthfolio account already mapped to a different SimpleFIN account is not a valid target. */
+  // Re-adding a connection on the Bridge issues new account ids, leaving the
+  // old mappings with no row of their own. They are listed separately so they
+  // can be cleared. An empty account list means the Bridge fetch itself
+  // failed, not that every account vanished, so nothing is flagged then.
+  const liveIds = new Set(sfAccounts.map((a) => a.id));
+  const staleMappings =
+    sfAccounts.length > 0 ? mappings.filter((m) => !liveIds.has(m.sfAccountId)) : [];
+
+  /**
+   * A Wealthfolio account mapped to a different live SimpleFIN account is not a
+   * valid target. One held only by a stale mapping is — that is how a re-added
+   * connection gets re-linked.
+   */
   function availableWfAccounts(sfAccountId: string) {
     const takenElsewhere = new Set(
-      mappings.filter((m) => m.sfAccountId !== sfAccountId).map((m) => m.wfAccountId),
+      mappings
+        .filter((m) => m.sfAccountId !== sfAccountId && !staleMappings.includes(m))
+        .map((m) => m.wfAccountId),
     );
     return wfAccounts.filter((a) => !takenElsewhere.has(a.id));
+  }
+
+  function wfAccountName(wfAccountId: string) {
+    return wfAccounts.find((a) => a.id === wfAccountId)?.name ?? wfAccountId;
   }
 
   function upsertMapping(sfAccount: SfAccount, wfAccountId: string) {
@@ -79,7 +97,12 @@ export function AccountMapTable({
       sfAccountName: sfAccount.name,
       orgName: sfAccount.orgName,
     };
-    onChange([...mappings.filter((m) => m.sfAccountId !== sfAccount.id), next]);
+    // A Wealthfolio account receives from one SimpleFIN account at a time, so
+    // picking one held by a stale mapping moves it here.
+    onChange([
+      ...mappings.filter((m) => m.sfAccountId !== sfAccount.id && m.wfAccountId !== wfAccountId),
+      next,
+    ]);
   }
 
   function handleSelectChange(sfAccount: SfAccount, value: string) {
@@ -185,6 +208,36 @@ export function AccountMapTable({
               </Fragment>
             );
           })}
+          {staleMappings.length > 0 && (
+            <TableRow>
+              <TableCell className={cn(compactCellClassName, 'font-medium')} colSpan={COLUMN_COUNT}>
+                No longer on SimpleFIN Bridge
+                <span className="text-muted-foreground font-normal">
+                  {' '}
+                  — re-map the account above, or unmap it here
+                </span>
+              </TableCell>
+            </TableRow>
+          )}
+          {staleMappings.map((m) => (
+            <TableRow key={m.sfAccountId}>
+              <TableCell className={cn(compactCellClassName, 'pl-9')} colSpan={3}>
+                {m.sfAccountName}
+                <span className="text-muted-foreground"> ({m.orgName})</span>
+              </TableCell>
+              <TableCell className={compactCellClassName}>{wfAccountName(m.wfAccountId)}</TableCell>
+              <TableCell className={compactCellClassName}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  aria-label={`Unmap ${m.sfAccountName}`}
+                  onClick={() => onChange(mappings.filter((other) => other.sfAccountId !== m.sfAccountId))}
+                >
+                  Unmap
+                </Button>
+              </TableCell>
+            </TableRow>
+          ))}
         </TableBody>
       </Table>
       {creatingFor && (

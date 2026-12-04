@@ -73,7 +73,7 @@ describe('AccountMapTable', () => {
     expect(screen.getByText('Savings')).toBeInTheDocument();
   });
 
-  it('excludes a Wealthfolio account already mapped to a different SimpleFIN account', async () => {
+  it('offers only Wealthfolio accounts not mapped to a live SimpleFIN account', async () => {
     const host = createMockHost();
     render(
       <AccountMapTable
@@ -81,10 +81,12 @@ describe('AccountMapTable', () => {
         sfAccounts={[CHECKING, SAVINGS]}
         wfAccounts={[
           { id: 'WF-1', name: 'My Checking' },
-          { id: 'WF-2', name: 'My Savings' },
+          { id: 'WF-2', name: 'My Old Savings' },
+          { id: 'WF-3', name: 'Spare' },
         ] as never}
         mappings={[
           { sfAccountId: 'ACT-1', wfAccountId: 'WF-1', mode: 'CASH', sfAccountName: 'Checking', orgName: 'Bank A' },
+          { sfAccountId: 'ACT-OLD', wfAccountId: 'WF-2', mode: 'CASH', sfAccountName: 'Savings', orgName: 'Bank A' },
         ]}
         onChange={vi.fn()}
         onAccountCreated={vi.fn()}
@@ -96,6 +98,80 @@ describe('AccountMapTable', () => {
 
     const savingsSelect = screen.getByRole('combobox', { name: /map savings/i });
     expect(within(savingsSelect).queryByRole('option', { name: 'My Checking' })).not.toBeInTheDocument();
-    expect(within(savingsSelect).getByRole('option', { name: 'My Savings' })).toBeInTheDocument();
+    expect(within(savingsSelect).getByRole('option', { name: 'My Old Savings' })).toBeInTheDocument();
+    expect(within(savingsSelect).getByRole('option', { name: 'Spare' })).toBeInTheDocument();
+  });
+
+  it('moves a Wealthfolio account off a stale mapping when a live SimpleFIN account picks it', async () => {
+    const host = createMockHost();
+    const onChange = vi.fn();
+    const live = { sfAccountId: 'ACT-1', wfAccountId: 'WF-1', mode: 'CASH', sfAccountName: 'Checking', orgName: 'Bank A' } as const;
+    render(
+      <AccountMapTable
+        api={host.api}
+        sfAccounts={[CHECKING, SAVINGS]}
+        wfAccounts={[
+          { id: 'WF-1', name: 'My Checking' },
+          { id: 'WF-2', name: 'My Old Savings' },
+        ] as never}
+        mappings={[
+          live,
+          { sfAccountId: 'ACT-OLD', wfAccountId: 'WF-2', mode: 'CASH', sfAccountName: 'Savings', orgName: 'Bank A' },
+        ]}
+        onChange={onChange}
+        onAccountCreated={vi.fn()}
+      />,
+    );
+
+    await userEvent.selectOptions(screen.getByRole('combobox', { name: /map savings/i }), 'WF-2');
+
+    expect(onChange).toHaveBeenCalledWith([
+      live,
+      { sfAccountId: 'ACT-2', wfAccountId: 'WF-2', mode: 'CASH', sfAccountName: 'Savings', orgName: 'Bank A' },
+    ]);
+  });
+
+  it('lists mappings the Bridge no longer returns and unmaps them', async () => {
+    const host = createMockHost();
+    const onChange = vi.fn();
+    const live = { sfAccountId: 'ACT-1', wfAccountId: 'WF-1', mode: 'CASH', sfAccountName: 'Checking', orgName: 'Bank A' } as const;
+    const stale = { sfAccountId: 'ACT-OLD', wfAccountId: 'WF-2', mode: 'CASH', sfAccountName: 'Old Card', orgName: 'Bank C' } as const;
+    render(
+      <AccountMapTable
+        api={host.api}
+        sfAccounts={[CHECKING]}
+        wfAccounts={[
+          { id: 'WF-1', name: 'My Checking' },
+          { id: 'WF-2', name: 'My Card' },
+        ] as never}
+        mappings={[live, stale]}
+        onChange={onChange}
+        onAccountCreated={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/no longer on simplefin bridge/i)).toBeInTheDocument();
+    expect(screen.getByText(/old card/i)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: /unmap old card/i }));
+    expect(onChange).toHaveBeenCalledWith([live]);
+  });
+
+  it('shows no stale group when the Bridge returned no accounts at all', async () => {
+    const host = createMockHost();
+    render(
+      <AccountMapTable
+        api={host.api}
+        sfAccounts={[]}
+        wfAccounts={[{ id: 'WF-1', name: 'My Checking' }] as never}
+        mappings={[
+          { sfAccountId: 'ACT-1', wfAccountId: 'WF-1', mode: 'CASH', sfAccountName: 'Checking', orgName: 'Bank A' },
+        ]}
+        onChange={vi.fn()}
+        onAccountCreated={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByText(/no longer on simplefin bridge/i)).not.toBeInTheDocument();
   });
 });
