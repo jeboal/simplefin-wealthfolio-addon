@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ActivityImport } from '@wealthfolio/addon-sdk';
+import type { ActivityImport, NetworkRequest } from '@wealthfolio/addon-sdk';
 import { createMockHost } from '../../test/mockHost';
 import type { SyncConfig } from '../storage/config';
 import { readDiagnostics } from '../storage/diagnostics';
@@ -78,6 +78,30 @@ describe('runSync', () => {
     const run = await runSync(okHost().api, config);
     expect(run.accounts).toHaveLength(2);
     expect(run.accounts.every((a) => a.error === null)).toBe(true);
+  });
+
+  it('fetches balances and holdings separately from per-account cash transactions', async () => {
+    const host = okHost();
+
+    await runSync(host.api, config);
+
+    const balanceRequest = host.requests.find(
+      (request) => new URL(request.url).searchParams.get('balances-only') === '1',
+    );
+    expect(balanceRequest).toBeDefined();
+    const balanceUrl = new URL(balanceRequest!.url);
+    expect(balanceUrl.searchParams.get('start-date')).toBeNull();
+    expect(balanceUrl.searchParams.getAll('account')).toEqual(['ACT-1', 'ACT-2']);
+
+    const transactionRequests = host.requests.filter(
+      (request) => !new URL(request.url).searchParams.has('balances-only'),
+    );
+    expect(transactionRequests).toHaveLength(2);
+    for (const request of transactionRequests) {
+      const requestUrl = new URL(request.url);
+      expect(requestUrl.searchParams.getAll('account')).toHaveLength(1);
+      expect(requestUrl.searchParams.has('start-date')).toBe(true);
+    }
   });
 
   it('isolates a per-account failure so the others still sync', async () => {
@@ -231,7 +255,15 @@ describe('runSync', () => {
 
     await runSync(host.api, { ...config, lookbackDays: 5 });
 
-    const requestUrl = new URL(host.requests[0].url);
+    const request = host.requests.find((r) => {
+      const url = new URL(r.url);
+      return (
+        url.searchParams.getAll('account').includes('ACT-1') &&
+        !url.searchParams.has('balances-only')
+      );
+    });
+    expect(request).toBeDefined();
+    const requestUrl = new URL(request!.url);
     const startDate = Number(requestUrl.searchParams.get('start-date'));
     const expectedFloor = nowSeconds - 5 * SECONDS_PER_DAY;
     expect(startDate).toBeLessThanOrEqual(expectedFloor);
@@ -250,7 +282,15 @@ describe('runSync', () => {
 
     await runSync(host.api, { ...config, lookbackDays: 5 });
 
-    const requestUrl = new URL(host.requests[0].url);
+    const request = host.requests.find((r) => {
+      const url = new URL(r.url);
+      return (
+        url.searchParams.getAll('account').includes('ACT-1') &&
+        !url.searchParams.has('balances-only')
+      );
+    });
+    expect(request).toBeDefined();
+    const requestUrl = new URL(request!.url);
     const startDate = Number(requestUrl.searchParams.get('start-date'));
     const lookbackFloor = nowSeconds - 5 * SECONDS_PER_DAY;
     expect(startDate).toBeLessThan(lookbackFloor);
@@ -730,14 +770,16 @@ describe('runSync opening-balance backfill', () => {
 
     await runSync(host.api, backfillConfig);
 
-    // The shared batch fetch (fired first) also scopes to this one mapping's
-    // account, so take the *last* single-account request — the per-account
-    // full-history pull that fires afterwards in syncOne.
-    const singleAccountRequests = host.requests.filter(
-      (r) => new URL(r.url).searchParams.getAll('account').length === 1,
-    );
-    const backfillRequest = singleAccountRequests[singleAccountRequests.length - 1];
-    expect(singleAccountRequests.length).toBeGreaterThanOrEqual(2);
+    // The balance/holdings request is separate; this is the per-account
+    // full-history request used for the opening-balance calculation.
+    const singleAccountRequests = host.requests.filter((r) => {
+      const url = new URL(r.url);
+      return (
+        url.searchParams.getAll('account').length === 1 && !url.searchParams.has('balances-only')
+      );
+    });
+    const backfillRequest = singleAccountRequests[0];
+    expect(singleAccountRequests).toHaveLength(1);
     expect(backfillRequest).toBeDefined();
     const startDate = Number(new URL(backfillRequest!.url).searchParams.get('start-date'));
     // 40 days back, give or take a second of test-run drift.
@@ -763,7 +805,7 @@ describe('runSync opening-balance backfill', () => {
 
     await runSync(host.api, backfillConfig);
 
-    expect(host.requests).toHaveLength(1);
+    expect(host.requests).toHaveLength(2);
   });
 
   it('reports a balance the host never returned as unchecked, not as agreeing', async () => {
@@ -842,5 +884,72 @@ describe('runSync opening-balance backfill', () => {
     });
 
     expect(host.requests).toHaveLength(1);
+  });
+
+  it('imports holdings when a separate cash transaction request times out', async () => {
+    const host = createMockHost();
+    const investmentAccount = {
+      org: { name: 'Brokerage' },
+      id: 'ACT-INV',
+      name: 'Brokerage',
+      currency: 'USD',
+      balance: '2500.00',
+      'balance-date': 1754524800,
+      transactions: [],
+      holdings: [
+        {
+          symbol: 'AAPL',
+          shares: '10',
+          currency: 'USD',
+          purchase_price: '150.00',
+          market_value: '2000.00',
+        },
+      ],
+    };
+    host.api.network.request = vi.fn(async (request: NetworkRequest) => {
+      host.requests.push(request);
+      if (new URL(request.url).searchParams.get('balances-only') === '1') {
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({ errors: [], accounts: [bridgePayload.accounts[0], investmentAccount] }),
+        };
+      }
+      throw new Error('simulated Bridge timeout');
+    }) as never;
+    host.api.accounts.getAll = vi.fn(async () => []);
+    host.api.snapshots.checkImport = vi.fn(async () => ({
+      existingDates: [],
+      symbols: [{ symbol: 'AAPL', found: true }],
+      validationErrors: [],
+    })) as never;
+    host.api.snapshots.importSnapshots = vi.fn(async () => ({
+      snapshotsImported: 1,
+      snapshotsFailed: 0,
+      errors: [],
+    })) as never;
+
+    const run = await runSync(host.api, {
+      ...config,
+      mappings: [
+        config.mappings[0],
+        {
+          sfAccountId: 'ACT-INV',
+          wfAccountId: 'WF-INV',
+          mode: 'HOLDINGS',
+          sfAccountName: 'Brokerage',
+          orgName: 'Brokerage',
+        },
+      ],
+    });
+
+    expect(run.accounts[0].error).toMatch(/network\.request.*20 seconds/);
+    expect(JSON.stringify(readDiagnostics())).toContain('simulated Bridge timeout');
+    expect(run.accounts[1].error).toBeNull();
+    expect(run.accounts[1].imported).toBe(1);
+    expect(host.api.snapshots.importSnapshots).toHaveBeenCalledWith(
+      'WF-INV',
+      [expect.objectContaining({ cashBalances: { USD: '500.00' } })],
+    );
   });
 });

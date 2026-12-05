@@ -54,7 +54,11 @@ export function SyncPage({ api }: SyncPageProps) {
 
     setError(null);
     setLoadingAccounts(true);
-    Promise.all([fetchAccounts(api.network, baseUrl, {}), api.accounts.getAll(), readHistory(api)])
+    Promise.all([
+      fetchAccounts(api.network, baseUrl, { balancesOnly: true }),
+      api.accounts.getAll(),
+      readHistory(api),
+    ])
       .then(([{ accounts }, wfAccountList, historyList]) => {
         setSfAccounts(accounts);
         setWfAccounts(wfAccountList);

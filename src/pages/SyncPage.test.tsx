@@ -61,6 +61,10 @@ describe('SyncPage', () => {
     render(<SyncPage api={host.api} />);
     expect(await screen.findByText('Checking')).toBeInTheDocument();
     expect(await screen.findByText('Bank A')).toBeInTheDocument();
+
+    const requestUrl = new URL(host.requests[0].url);
+    expect(requestUrl.searchParams.get('balances-only')).toBe('1');
+    expect(requestUrl.searchParams.has('start-date')).toBe(false);
   });
 
   it('persists a chosen mapping', async () => {

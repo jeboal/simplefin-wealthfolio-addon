@@ -1,6 +1,6 @@
 import type { AccountType, HostAPI } from '@wealthfolio/addon-sdk';
 import { fetchAccounts } from '../simplefin/client';
-import type { SfAccount, SfTransaction } from '../simplefin/parse';
+import type { SfAccount, SfBridgeError, SfTransaction } from '../simplefin/parse';
 import { cashAccountIdsFrom, type AccountMapping, type SyncConfig } from '../storage/config';
 import { appendRun, type AccountRunResult, type SyncRun } from '../storage/history';
 import { recordDiagnostic } from '../storage/diagnostics';
@@ -28,25 +28,39 @@ const SECONDS_PER_DAY = 86_400;
  */
 const FULL_HISTORY_DAYS = 40;
 
-/**
- * Full-history pull for a CASH mapping's first-ever sync. The shared batch
- * fetch in runSync is deliberately windowed (lookbackDays), so a fresh
- * mapping never gets more than one statement cycle from it — this is the
- * separate, per-account counterpart that asks for as much of that as the
- * Bridge allows, so the opening-balance plug below has as little gap as
- * possible left to cover.
- */
-async function fetchFullHistory(
+async function recordBridgeErrors(
   api: HostAPI,
-  baseUrl: string,
-  sfAccountId: string,
-): Promise<SfAccount | undefined> {
-  const nowSeconds = Math.floor(Date.now() / 1000);
-  const { accounts } = await fetchAccounts(api.network, baseUrl, {
-    accountIds: [sfAccountId],
-    startDate: nowSeconds - FULL_HISTORY_DAYS * SECONDS_PER_DAY,
+  errors: SfBridgeError[],
+  accountIds: string[],
+): Promise<void> {
+  for (const bridgeError of errors) {
+    await recordDiagnostic(
+      api,
+      `SimpleFIN Bridge returned an account error (${bridgeError.code})`,
+      new Error(bridgeError.msg),
+      {
+        details: {
+          request: {
+            method: 'GET',
+            endpoint: '/accounts',
+            accountIds,
+          },
+          response: bridgeError,
+        },
+      },
+    );
+  }
+}
+
+function bridgeErrorsAsError(errors: SfBridgeError[], accountId: string): Error {
+  const error = new Error(errors.map((bridgeError) => bridgeError.msg).join('; '));
+  Object.assign(error, {
+    diagnosticDetails: {
+      request: { method: 'GET', endpoint: '/accounts', accountIds: [accountId] },
+      response: errors,
+    },
   });
-  return accounts.find((a) => a.id === sfAccountId);
+  return error;
 }
 
 /**
@@ -135,9 +149,9 @@ async function pushOpeningBalance(
 
 async function syncOne(
   api: HostAPI,
-  baseUrl: string,
   mapping: AccountMapping,
   sfAccount: SfAccount | undefined,
+  transactionFetchError: Error | undefined,
   wfBalances: Map<string, string>,
   wfAccountTypes: Map<string, AccountType>,
   wfAccountCurrencies: Map<string, string>,
@@ -224,16 +238,15 @@ async function syncOne(
     }
 
     operation = 'read sync watermark';
+    if (transactionFetchError) {
+      operation = 'fetch cash transaction history from SimpleFIN Bridge';
+      throw transactionFetchError;
+    }
+
     const watermark = await readWatermark(api, mapping.wfAccountId);
     const isFirstSync = watermark.lastPosted === 0;
-
-    // A fresh mapping never has enough in the shared, lookbackDays-windowed
-    // batch fetch to seed an accurate opening balance — pull this one
-    // account's full history separately before pushing anything.
-    operation = isFirstSync ? 'fetch first-sync account history' : 'prepare cash transaction import';
-    const syncSfAccount = isFirstSync
-      ? ((await fetchFullHistory(api, baseUrl, mapping.sfAccountId)) ?? sfAccount)
-      : sfAccount;
+    operation = 'prepare cash transaction import';
+    const syncSfAccount = sfAccount;
 
     const destinationAccountType = wfAccountTypes.get(mapping.wfAccountId) ?? 'CASH';
     // Activities register in the Wealthfolio account's own currency, not
@@ -325,13 +338,14 @@ async function runSyncCore(
   if (!config.baseUrl) {
     throw new Error('Not connected to SimpleFIN — claim a setup token first.');
   }
+  const baseUrl = config.baseUrl;
 
   const startedAt = new Date().toISOString();
 
   setOperation('read mapped-account sync watermarks');
-  // One fetch covers every account; the Bridge bills per call, and a single
-  // response also lets one institution's error surface alongside healthy data.
-  // The window starts at the oldest watermark so no account is short-changed.
+  // Keep the balance/holdings request small: requesting transaction history
+  // for every mapped account in this call is what can exceed the Bridge
+  // broker's 20-second timeout.
   const watermarks = await Promise.all(
     config.mappings.map((m) => readWatermark(api, m.wfAccountId)),
   );
@@ -351,29 +365,85 @@ async function runSyncCore(
   const startDate = Math.max(0, Math.min(watermarkFloor, lookbackFloor));
 
   setOperation('request account data from SimpleFIN Bridge');
-  const { accounts, errors } = await fetchAccounts(api.network, config.baseUrl, {
-    startDate,
+  const { accounts, errors: balanceErrors } = await fetchAccounts(api.network, baseUrl, {
     accountIds: config.mappings.map((m) => m.sfAccountId),
+    balancesOnly: true,
   });
-  for (const bridgeError of errors) {
-    await recordDiagnostic(
-      api,
-      `SimpleFIN Bridge returned an account error (${bridgeError.code})`,
-      new Error(bridgeError.msg),
-      {
-        details: {
-          request: {
-            method: 'GET',
-            endpoint: '/accounts',
-            accountIds: config.mappings.map((mapping) => mapping.sfAccountId),
-          },
-          response: bridgeError,
-        },
-      },
-    );
-  }
+  await recordBridgeErrors(
+    api,
+    balanceErrors,
+    config.mappings.map((mapping) => mapping.sfAccountId),
+  );
+  const bySfId = new Map(accounts.map((account) => [account.id, account]));
+  const watermarkByWfAccountId = new Map(
+    config.mappings.map((mapping, index) => [mapping.wfAccountId, watermarks[index]]),
+  );
 
-  const bySfId = new Map(accounts.map((a) => [a.id, a]));
+  // Transactions are only needed for CASH mappings. Fetch each account
+  // independently so one slow or broken institution does not block the rest;
+  // a first sync gets the existing 40-day opening-balance history window.
+  setOperation('request cash transaction history from SimpleFIN Bridge');
+  const cashMappings = config.mappings.filter((mapping) => mapping.mode === 'CASH');
+  const transactionFetches = await Promise.all(
+    cashMappings.map(async (mapping) => {
+      const watermark = watermarkByWfAccountId.get(mapping.wfAccountId);
+      const transactionStartDate =
+        watermark?.lastPosted === 0
+          ? nowSeconds - FULL_HISTORY_DAYS * SECONDS_PER_DAY
+          : startDate;
+      try {
+        const result = await fetchAccounts(api.network, baseUrl, {
+          startDate: transactionStartDate,
+          accountIds: [mapping.sfAccountId],
+        });
+        return { mapping, ...result, fetchError: null as Error | null };
+      } catch (error) {
+        return {
+          mapping,
+          accounts: [] as SfAccount[],
+          errors: [] as SfBridgeError[],
+          fetchError: error instanceof Error ? error : new Error(String(error)),
+        };
+      }
+    }),
+  );
+
+  const transactionFetchErrors = new Map<string, Error>();
+  const bridgeErrorsByKey = new Map(balanceErrors.map((error) => [error.key, error]));
+  for (const result of transactionFetches) {
+    for (const bridgeError of result.errors) {
+      bridgeErrorsByKey.set(bridgeError.key, bridgeError);
+    }
+    await recordBridgeErrors(api, result.errors, [result.mapping.sfAccountId]);
+
+    let fetchError = result.fetchError;
+    if (!fetchError && result.errors.length > 0) {
+      fetchError = bridgeErrorsAsError(result.errors, result.mapping.sfAccountId);
+    }
+
+    const transactionAccount = result.accounts.find(
+      (account) => account.id === result.mapping.sfAccountId,
+    );
+    if (!fetchError && !transactionAccount) {
+      fetchError = new Error(
+        `SimpleFIN did not return transaction history for ${result.mapping.sfAccountName} ` +
+          `(${result.mapping.sfAccountId}).`,
+      );
+    }
+
+    if (fetchError) {
+      transactionFetchErrors.set(result.mapping.sfAccountId, fetchError);
+      continue;
+    }
+
+    const balanceAccount = bySfId.get(result.mapping.sfAccountId);
+    if (balanceAccount && transactionAccount) {
+      bySfId.set(result.mapping.sfAccountId, {
+        ...balanceAccount,
+        transactions: transactionAccount.transactions,
+      });
+    }
+  }
 
   // Wealthfolio balances for the post-sync mismatch check. A failure here must
   // not fail the run — the check is diagnostic, so it degrades to "unavailable".
@@ -418,9 +488,9 @@ async function runSyncCore(
     setOperation(`sync mapped account ${mapping.sfAccountName} (${mapping.sfAccountId})`);
     const { accountResult, candidates } = await syncOne(
       api,
-      config.baseUrl,
       mapping,
       bySfId.get(mapping.sfAccountId),
+      transactionFetchErrors.get(mapping.sfAccountId),
       wfBalances,
       wfAccountTypes,
       wfAccountCurrencies,
@@ -472,7 +542,7 @@ async function runSyncCore(
     startedAt,
     finishedAt: new Date().toISOString(),
     accounts: results,
-    bridgeErrors: errors,
+    bridgeErrors: Array.from(bridgeErrorsByKey.values()),
   };
 
   setOperation('save sync run history');

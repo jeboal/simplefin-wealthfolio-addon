@@ -203,3 +203,4 @@ This file contains a growing ruleset that improves over time. **At session start
 14. [PROCESS] Never merge or commit changes — the user explicitly requested neither.
 15. [UX] Keep the SimpleFIN broker timeout at 20 seconds — longer waits are unacceptable during a manual sync.
 16. [PROCESS] A current explicit user request to merge supersedes an older task-specific no-merge rule; do not infer permission for unrelated merges or commits.
+17. [PROCESS] Always identify whether a failing SimpleFIN request runs on addon mount or on explicit Sync before diagnosing; the mount path also requests `/accounts` and can fail independently of sync.
