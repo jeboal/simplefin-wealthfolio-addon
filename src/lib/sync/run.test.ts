@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ActivityImport, NetworkRequest } from '@wealthfolio/addon-sdk';
+import type { ActivityImport, NetworkRequest, SnapshotInput } from '@wealthfolio/addon-sdk';
 import { createMockHost } from '../../test/mockHost';
-import type { SyncConfig } from '../storage/config';
+import type { AccountMapping, SyncConfig } from '../storage/config';
 import { readDiagnostics } from '../storage/diagnostics';
 import { readStaging, writeStaging } from '../storage/staging';
 import { writeWatermark } from '../storage/watermark';
@@ -55,6 +55,101 @@ const bridgePayload = {
     },
   ],
 };
+
+const investmentMapping: AccountMapping = {
+  sfAccountId: 'ACT-INV',
+  wfAccountId: 'WF-INV',
+  mode: 'HOLDINGS',
+  sfAccountName: 'Brokerage',
+  orgName: 'Brokerage',
+};
+
+const investmentHoldings = [
+  {
+    symbol: 'AAPL',
+    shares: '10',
+    currency: 'USD',
+    cost_basis: '1500.00',
+    purchase_price: '150.00',
+    market_value: '2000.00',
+  },
+  {
+    symbol: 'MSFT',
+    shares: '2',
+    currency: 'USD',
+    cost_basis: '350.00',
+    purchase_price: '175.00',
+    market_value: '400.00',
+  },
+];
+
+function investmentBridgeAccount(holdings: unknown[] | null = investmentHoldings) {
+  const account: Record<string, unknown> = {
+    org: { name: 'Brokerage' },
+    id: 'ACT-INV',
+    name: 'Brokerage',
+    currency: 'USD',
+    balance: '2500.00',
+    'balance-date': 1754524800,
+    transactions: [],
+  };
+  if (holdings !== null) account.holdings = holdings;
+  return account;
+}
+
+function syncHostWithAccounts(accounts: Array<Record<string, unknown>>) {
+  const host = createMockHost();
+  host.api.network.request = vi.fn(async (request: NetworkRequest) => {
+    host.requests.push(request);
+    const url = new URL(request.url);
+    const requestedIds = new Set(url.searchParams.getAll('account'));
+    const responseAccounts = accounts
+      .filter((account) => requestedIds.has(String(account.id)))
+      .map((account) => {
+        if (url.searchParams.get('balances-only') !== '1') return account;
+        const balanceOnlyAccount = { ...account };
+        delete balanceOnlyAccount.holdings;
+        delete balanceOnlyAccount.transactions;
+        return balanceOnlyAccount;
+      });
+    return {
+      status: 200,
+      headers: {},
+      body: JSON.stringify({ errors: [], accounts: responseAccounts }),
+    };
+  }) as never;
+  host.api.accounts.getAll = vi.fn(async () => []);
+  host.api.activities.checkImport = vi.fn(async (rows: ActivityImport[]) => rows);
+  host.api.activities.import = vi.fn(async (rows: ActivityImport[]) => ({
+    activities: [],
+    importRunId: 'R',
+    summary: {
+      total: rows.length,
+      imported: rows.length,
+      skipped: 0,
+      duplicates: 0,
+      assetsCreated: 0,
+      success: true,
+    },
+  }));
+  host.api.snapshots.checkImport = vi.fn(async (_accountId: string, snapshots: SnapshotInput[]) => ({
+    existingDates: [],
+    symbols: snapshots.flatMap((snapshot) =>
+      snapshot.positions.map((position) => ({ symbol: position.symbol, found: true })),
+    ),
+    validationErrors: [],
+  })) as never;
+  host.api.snapshots.importSnapshots = vi.fn(async (_accountId: string, snapshots: SnapshotInput[]) => ({
+    snapshotsImported: snapshots.length,
+    snapshotsFailed: 0,
+    errors: [],
+  })) as never;
+  return host;
+}
+
+function configForMappings(mappings: AccountMapping[]): SyncConfig {
+  return { ...config, mappings };
+}
 
 function okHost() {
   const host = createMockHost();
@@ -875,6 +970,157 @@ describe('runSync opening-balance backfill', () => {
     expect(run.accounts[0].warning).toMatch(/BTC/);
   });
 
+  it('fetches full SimpleFIN data for HOLDINGS accounts before importing snapshots', async () => {
+    const host = syncHostWithAccounts([investmentBridgeAccount()]);
+
+    await runSync(host.api, configForMappings([investmentMapping]));
+
+    const fullDataRequest = host.requests.find((request) => {
+      const url = new URL(request.url);
+      return (
+        url.searchParams.getAll('account').includes('ACT-INV') &&
+        !url.searchParams.has('balances-only')
+      );
+    });
+    expect(fullDataRequest).toBeDefined();
+    expect(new URL(fullDataRequest!.url).searchParams.has('start-date')).toBe(false);
+  });
+
+  it('imports the returned investment position and calculated cash as a snapshot', async () => {
+    const host = syncHostWithAccounts([investmentBridgeAccount([investmentHoldings[0]])]);
+
+    await runSync(host.api, configForMappings([investmentMapping]));
+
+    expect(host.api.snapshots.checkImport).toHaveBeenCalledWith('WF-INV', [
+      {
+        date: '2025-08-07',
+        positions: [{ symbol: 'AAPL', quantity: '10', avgCost: '150.00', currency: 'USD' }],
+        cashBalances: { USD: '500.00' },
+      },
+    ]);
+    expect(host.api.snapshots.importSnapshots).toHaveBeenCalledWith('WF-INV', [
+      expect.objectContaining({
+        positions: [{ symbol: 'AAPL', quantity: '10', avgCost: '150.00', currency: 'USD' }],
+      }),
+    ]);
+  });
+
+  it('imports every security position reported for one HOLDINGS account', async () => {
+    const host = syncHostWithAccounts([investmentBridgeAccount()]);
+
+    await runSync(host.api, configForMappings([investmentMapping]));
+
+    expect(host.api.snapshots.checkImport).toHaveBeenCalledWith(
+      'WF-INV',
+      [
+        expect.objectContaining({
+          positions: [
+            { symbol: 'AAPL', quantity: '10', avgCost: '150.00', currency: 'USD' },
+            { symbol: 'MSFT', quantity: '2', avgCost: '175.00', currency: 'USD' },
+          ],
+          cashBalances: { USD: '100.00' },
+        }),
+      ],
+    );
+  });
+
+  it.each([
+    ['an empty holdings list', investmentBridgeAccount([])],
+    ['a missing holdings list', investmentBridgeAccount(null)],
+  ])('warns and records a diagnostic for %s', async (_description, account) => {
+    const host = syncHostWithAccounts([account]);
+
+    const run = await runSync(host.api, configForMappings([investmentMapping]));
+
+    expect(run.accounts[0].warning).toEqual(expect.stringMatching(/no holdings/i));
+    expect(host.api.snapshots.checkImport).not.toHaveBeenCalled();
+    expect(host.api.logger.error).toHaveBeenCalledWith(
+      expect.stringContaining('SimpleFIN returned no holdings'),
+    );
+  });
+
+  it('keeps importing CASH transactions from the per-account full-data response', async () => {
+    const host = syncHostWithAccounts([bridgePayload.accounts[0]]);
+    const importedRows: ActivityImport[] = [];
+    host.api.activities.import = vi.fn(async (rows: ActivityImport[]) => {
+      importedRows.push(...rows);
+      return {
+        activities: [],
+        importRunId: 'R',
+        summary: {
+          total: rows.length,
+          imported: rows.length,
+          skipped: 0,
+          duplicates: 0,
+          assetsCreated: 0,
+          success: true,
+        },
+      };
+    });
+    await writeWatermark(host.api, 'WF-1', { lastPosted: 1, recentIds: [] });
+
+    const run = await runSync(host.api, configForMappings([config.mappings[0]]));
+
+    expect(run.accounts[0].error).toBeNull();
+    expect(run.accounts[0].imported).toBe(1);
+    expect(importedRows).toHaveLength(1);
+    expect(importedRows[0]).toMatchObject({
+      accountId: 'WF-1',
+      activityType: 'WITHDRAWAL',
+      amount: '10.00',
+      comment: 'X',
+    });
+    expect(host.api.snapshots.importSnapshots).not.toHaveBeenCalled();
+  });
+
+  it('syncs CASH transactions and HOLDINGS positions in the same run', async () => {
+    const host = syncHostWithAccounts([bridgePayload.accounts[0], investmentBridgeAccount()]);
+    await writeWatermark(host.api, 'WF-1', { lastPosted: 1, recentIds: [] });
+
+    const run = await runSync(
+      host.api,
+      configForMappings([config.mappings[0], investmentMapping]),
+    );
+
+    expect(run.accounts.map((account) => account.error)).toEqual([null, null]);
+    expect(run.accounts[0].imported).toBe(1);
+    expect(host.api.snapshots.checkImport).toHaveBeenCalledWith(
+      'WF-INV',
+      [expect.objectContaining({ positions: expect.arrayContaining([expect.objectContaining({ symbol: 'AAPL' })]) })],
+    );
+    expect(host.api.snapshots.importSnapshots).toHaveBeenCalledOnce();
+  });
+
+  it('does not re-import a holdings snapshot when the same sync is repeated', async () => {
+    const host = syncHostWithAccounts([investmentBridgeAccount([investmentHoldings[0]])]);
+    const existingDates = new Set<string>();
+    host.api.snapshots.checkImport = vi.fn(
+      async (_accountId: string, snapshots: SnapshotInput[]) => ({
+        existingDates: snapshots
+          .map((snapshot) => snapshot.date)
+          .filter((date) => existingDates.has(date)),
+        symbols: snapshots.flatMap((snapshot) =>
+          snapshot.positions.map((position) => ({ symbol: position.symbol, found: true })),
+        ),
+        validationErrors: [],
+      }),
+    ) as never;
+    host.api.snapshots.importSnapshots = vi.fn(
+      async (_accountId: string, snapshots: SnapshotInput[]) => {
+        snapshots.forEach((snapshot) => existingDates.add(snapshot.date));
+        return { snapshotsImported: snapshots.length, snapshotsFailed: 0, errors: [] };
+      },
+    ) as never;
+
+    const firstRun = await runSync(host.api, configForMappings([investmentMapping]));
+    const secondRun = await runSync(host.api, configForMappings([investmentMapping]));
+
+    expect(firstRun.accounts[0].imported).toBe(1);
+    expect(secondRun.accounts[0].imported).toBe(0);
+    expect(secondRun.accounts[0].skipped).toBe(1);
+    expect(host.api.snapshots.importSnapshots).toHaveBeenCalledOnce();
+  });
+
   it('does not run the backfill path for a HOLDINGS mapping', async () => {
     const { host } = backfillHost('100.00', []);
 
@@ -883,7 +1129,10 @@ describe('runSync opening-balance backfill', () => {
       mappings: [{ ...backfillConfig.mappings[0], mode: 'HOLDINGS' }],
     });
 
-    expect(host.requests).toHaveLength(1);
+    expect(host.requests).toHaveLength(2);
+    expect(
+      host.requests.every((request) => !new URL(request.url).searchParams.has('start-date')),
+    ).toBe(true);
   });
 
   it('imports holdings when a separate cash transaction request times out', async () => {
@@ -908,11 +1157,25 @@ describe('runSync opening-balance backfill', () => {
     };
     host.api.network.request = vi.fn(async (request: NetworkRequest) => {
       host.requests.push(request);
-      if (new URL(request.url).searchParams.get('balances-only') === '1') {
+      const requestUrl = new URL(request.url);
+      if (requestUrl.searchParams.get('balances-only') === '1') {
         return {
           status: 200,
           headers: {},
-          body: JSON.stringify({ errors: [], accounts: [bridgePayload.accounts[0], investmentAccount] }),
+          body: JSON.stringify({
+            errors: [],
+            accounts: [
+              bridgePayload.accounts[0],
+              { ...investmentAccount, holdings: [], transactions: [] },
+            ],
+          }),
+        };
+      }
+      if (requestUrl.searchParams.getAll('account').includes('ACT-INV')) {
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({ errors: [], accounts: [investmentAccount] }),
         };
       }
       throw new Error('simulated Bridge timeout');

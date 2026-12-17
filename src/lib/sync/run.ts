@@ -151,7 +151,7 @@ async function syncOne(
   api: HostAPI,
   mapping: AccountMapping,
   sfAccount: SfAccount | undefined,
-  transactionFetchError: Error | undefined,
+  accountFetchError: Error | undefined,
   wfBalances: Map<string, string>,
   wfAccountTypes: Map<string, AccountType>,
   wfAccountCurrencies: Map<string, string>,
@@ -202,12 +202,34 @@ async function syncOne(
   let operation = 'prepare mapped account';
   try {
     if (mapping.mode === 'HOLDINGS') {
+      if (accountFetchError) {
+        operation = 'fetch full holdings data from SimpleFIN Bridge';
+        throw accountFetchError;
+      }
+
       operation = 'check and import holdings snapshot';
       const { imported, skipped, unresolvedSymbols, dateAdjustment } = await syncHoldingsAccount(
         api,
         mapping,
         sfAccount,
       );
+      const noHoldingsWarning =
+        sfAccount.holdings.length === 0
+          ? 'SimpleFIN returned no holdings; no holdings snapshot was imported'
+          : null;
+      if (noHoldingsWarning) {
+        await recordDiagnostic(
+          api,
+          'SimpleFIN returned no holdings for HOLDINGS account',
+          new Error(noHoldingsWarning),
+          {
+            details: {
+              request: { accountId: mapping.sfAccountId },
+              response: { holdingsCount: sfAccount.holdings.length },
+            },
+          },
+        );
+      }
       const balance = compareBalances(
         sfAccount.balance,
         wfBalances.get(mapping.wfAccountId) ?? null,
@@ -221,6 +243,7 @@ async function syncOne(
           balanceMismatch: balance.mismatch,
           balanceUnchecked: balance.unchecked,
           warning: [
+            noHoldingsWarning,
             unresolvedSymbols.length > 0
               ? `Wealthfolio could not resolve ${unresolvedSymbols.join(', ')} — ` +
                 'those holdings may be priced against the wrong security'
@@ -238,9 +261,9 @@ async function syncOne(
     }
 
     operation = 'read sync watermark';
-    if (transactionFetchError) {
+    if (accountFetchError) {
       operation = 'fetch cash transaction history from SimpleFIN Bridge';
-      throw transactionFetchError;
+      throw accountFetchError;
     }
 
     const watermark = await readWatermark(api, mapping.wfAccountId);
@@ -378,6 +401,69 @@ async function runSyncCore(
   const watermarkByWfAccountId = new Map(
     config.mappings.map((mapping, index) => [mapping.wfAccountId, watermarks[index]]),
   );
+  const bridgeErrorsByKey = new Map(balanceErrors.map((error) => [error.key, error]));
+  const accountFetchErrors = new Map<string, Error>();
+
+  // HOLDINGS snapshots need positions, which balances-only responses omit.
+  // Fetch each mapped investment account separately so one Bridge failure
+  // does not prevent other accounts from syncing.
+  setOperation('request full holdings data from SimpleFIN Bridge');
+  const holdingsMappings = config.mappings.filter((mapping) => mapping.mode === 'HOLDINGS');
+  const holdingsFetches = await Promise.all(
+    holdingsMappings.map(async (mapping) => {
+      try {
+        const result = await fetchAccounts(api.network, baseUrl, {
+          accountIds: [mapping.sfAccountId],
+        });
+        return { mapping, ...result, fetchError: null as Error | null };
+      } catch (error) {
+        return {
+          mapping,
+          accounts: [] as SfAccount[],
+          errors: [] as SfBridgeError[],
+          fetchError: error instanceof Error ? error : new Error(String(error)),
+        };
+      }
+    }),
+  );
+  for (const result of holdingsFetches) {
+    for (const bridgeError of result.errors) {
+      bridgeErrorsByKey.set(bridgeError.key, bridgeError);
+    }
+    await recordBridgeErrors(api, result.errors, [result.mapping.sfAccountId]);
+
+    let fetchError = result.fetchError;
+    if (!fetchError && result.errors.length > 0) {
+      fetchError = bridgeErrorsAsError(result.errors, result.mapping.sfAccountId);
+    }
+
+    const fullDataAccount = result.accounts.find(
+      (account) => account.id === result.mapping.sfAccountId,
+    );
+    if (fetchError) {
+      accountFetchErrors.set(result.mapping.sfAccountId, fetchError);
+      continue;
+    }
+
+    if (!fullDataAccount) {
+      accountFetchErrors.set(
+        result.mapping.sfAccountId,
+        new Error(
+          `SimpleFIN did not return full holdings data for ${result.mapping.sfAccountName} ` +
+            `(${result.mapping.sfAccountId}).`,
+        ),
+      );
+      continue;
+    }
+
+    const balanceAccount = bySfId.get(result.mapping.sfAccountId);
+    bySfId.set(
+      result.mapping.sfAccountId,
+      balanceAccount
+        ? { ...balanceAccount, holdings: fullDataAccount.holdings }
+        : fullDataAccount,
+    );
+  }
 
   // Transactions are only needed for CASH mappings. Fetch each account
   // independently so one slow or broken institution does not block the rest;
@@ -408,8 +494,7 @@ async function runSyncCore(
     }),
   );
 
-  const transactionFetchErrors = new Map<string, Error>();
-  const bridgeErrorsByKey = new Map(balanceErrors.map((error) => [error.key, error]));
+  const transactionFetchErrors = accountFetchErrors;
   for (const result of transactionFetches) {
     for (const bridgeError of result.errors) {
       bridgeErrorsByKey.set(bridgeError.key, bridgeError);
@@ -490,7 +575,7 @@ async function runSyncCore(
       api,
       mapping,
       bySfId.get(mapping.sfAccountId),
-      transactionFetchErrors.get(mapping.sfAccountId),
+      accountFetchErrors.get(mapping.sfAccountId),
       wfBalances,
       wfAccountTypes,
       wfAccountCurrencies,
