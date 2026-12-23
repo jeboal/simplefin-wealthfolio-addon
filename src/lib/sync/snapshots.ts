@@ -47,10 +47,6 @@ export async function syncHoldingsAccount(
   unresolvedSymbols: string[];
   dateAdjustment?: { from: string; to: string };
 }> {
-  if (sfAccount.holdings.length === 0) {
-    return { imported: 0, skipped: 0, unresolvedSymbols: [] };
-  }
-
   let snapshot = toSnapshotInput(sfAccount);
   let dateAdjustment: { from: string; to: string } | undefined;
   const utcToday = new Date().toISOString().slice(0, 10);

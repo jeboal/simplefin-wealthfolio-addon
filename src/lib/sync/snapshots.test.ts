@@ -150,14 +150,36 @@ describe('syncHoldingsAccount', () => {
     ).rejects.toThrow(/unknown symbol ZZZZ/);
   });
 
-  it('does nothing for an account with no holdings', async () => {
+  it('imports the account balance as cash when there are no holdings', async () => {
     const host = createMockHost();
-    host.api.snapshots.checkImport = vi.fn();
+    host.api.snapshots.checkImport = vi.fn(async () => ({
+      existingDates: [],
+      symbols: [],
+      validationErrors: [],
+    }));
+    host.api.snapshots.importSnapshots = vi.fn(async () => ({
+      snapshotsImported: 1,
+      snapshotsFailed: 0,
+      errors: [],
+    }));
 
-    const result = await syncHoldingsAccount(host.api, mapping, account([]) as never);
+    const result = await syncHoldingsAccount(host.api, mapping, account([], '74009.24') as never);
 
-    expect(host.api.snapshots.checkImport).not.toHaveBeenCalled();
-    expect(result).toEqual({ imported: 0, skipped: 0, unresolvedSymbols: [] });
+    expect(host.api.snapshots.checkImport).toHaveBeenCalledWith('WF-2', [
+      {
+        date: '2025-08-07',
+        positions: [],
+        cashBalances: { USD: '74009.24' },
+      },
+    ]);
+    expect(host.api.snapshots.importSnapshots).toHaveBeenCalledWith('WF-2', [
+      {
+        date: '2025-08-07',
+        positions: [],
+        cashBalances: { USD: '74009.24' },
+      },
+    ]);
+    expect(result).toEqual({ imported: 1, skipped: 0, unresolvedSymbols: [] });
   });
 
   it('treats an ISO-instant existingDates entry as the same day, not a new snapshot', async () => {

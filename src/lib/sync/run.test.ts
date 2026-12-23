@@ -1027,15 +1027,28 @@ describe('runSync opening-balance backfill', () => {
   it.each([
     ['an empty holdings list', investmentBridgeAccount([])],
     ['a missing holdings list', investmentBridgeAccount(null)],
-  ])('warns and records a diagnostic for %s', async (_description, account) => {
+  ])('imports a cash-only snapshot and records a diagnostic for %s', async (_description, account) => {
     const host = syncHostWithAccounts([account]);
 
     const run = await runSync(host.api, configForMappings([investmentMapping]));
 
-    expect(run.accounts[0].warning).toEqual(expect.stringMatching(/no holdings/i));
-    expect(host.api.snapshots.checkImport).not.toHaveBeenCalled();
+    expect(run.accounts[0].warning).toMatch(/no security holdings; snapshot contains cash balance only/i);
+    expect(host.api.snapshots.checkImport).toHaveBeenCalledWith('WF-INV', [
+      {
+        date: '2025-08-07',
+        positions: [],
+        cashBalances: { USD: '2500.00' },
+      },
+    ]);
+    expect(host.api.snapshots.importSnapshots).toHaveBeenCalledWith('WF-INV', [
+      {
+        date: '2025-08-07',
+        positions: [],
+        cashBalances: { USD: '2500.00' },
+      },
+    ]);
     expect(host.api.logger.error).toHaveBeenCalledWith(
-      expect.stringContaining('SimpleFIN returned no holdings'),
+      expect.stringContaining('SimpleFIN returned no security holdings'),
     );
   });
 

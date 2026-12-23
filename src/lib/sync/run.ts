@@ -215,12 +215,12 @@ async function syncOne(
       );
       const noHoldingsWarning =
         sfAccount.holdings.length === 0
-          ? 'SimpleFIN returned no holdings; no holdings snapshot was imported'
+          ? 'SimpleFIN returned no security holdings; snapshot contains cash balance only'
           : null;
       if (noHoldingsWarning) {
         await recordDiagnostic(
           api,
-          'SimpleFIN returned no holdings for HOLDINGS account',
+          'SimpleFIN returned no security holdings for HOLDINGS account',
           new Error(noHoldingsWarning),
           {
             details: {

@@ -31,7 +31,8 @@ export interface AccountMapTableProps {
   onAccountCreated: (account: Account) => void;
 }
 
-function defaultModeFor(sfAccount: SfAccount): SyncMode {
+function defaultModeFor(sfAccount: SfAccount, wfAccount?: Account): SyncMode {
+  if (wfAccount?.accountType === 'SECURITIES') return 'HOLDINGS';
   return sfAccount.holdings.length > 0 ? 'HOLDINGS' : 'CASH';
 }
 
@@ -88,12 +89,13 @@ export function AccountMapTable({
     return wfAccounts.find((a) => a.id === wfAccountId)?.name ?? wfAccountId;
   }
 
-  function upsertMapping(sfAccount: SfAccount, wfAccountId: string) {
+  function upsertMapping(sfAccount: SfAccount, wfAccountId: string, createdAccount?: Account) {
     const existing = mappingFor(sfAccount.id);
+    const wfAccount = createdAccount ?? wfAccounts.find((account) => account.id === wfAccountId);
     const next: AccountMapping = {
       sfAccountId: sfAccount.id,
       wfAccountId,
-      mode: existing?.mode ?? defaultModeFor(sfAccount),
+      mode: existing?.mode ?? defaultModeFor(sfAccount, wfAccount),
       sfAccountName: sfAccount.name,
       orgName: sfAccount.orgName,
     };
@@ -125,7 +127,7 @@ export function AccountMapTable({
 
   function handleAccountCreated(sfAccount: SfAccount, account: Account) {
     onAccountCreated(account);
-    upsertMapping(sfAccount, account.id);
+    upsertMapping(sfAccount, account.id, account);
     setCreatingFor(null);
   }
 

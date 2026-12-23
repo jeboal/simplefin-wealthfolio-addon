@@ -131,6 +131,36 @@ describe('AccountMapTable', () => {
     ]);
   });
 
+  it('defaults securities accounts with no returned holdings to Holdings mode', async () => {
+    const host = createMockHost();
+    const onChange = vi.fn();
+    render(
+      <AccountMapTable
+        api={host.api}
+        sfAccounts={[BROKERAGE]}
+        wfAccounts={[{ id: 'WF-SECURITIES', name: 'Brokerage', accountType: 'SECURITIES' }] as never}
+        mappings={[]}
+        onChange={onChange}
+        onAccountCreated={vi.fn()}
+      />,
+    );
+
+    await userEvent.selectOptions(
+      screen.getByRole('combobox', { name: /map brokerage/i }),
+      'WF-SECURITIES',
+    );
+
+    expect(onChange).toHaveBeenCalledWith([
+      {
+        sfAccountId: 'ACT-3',
+        wfAccountId: 'WF-SECURITIES',
+        mode: 'HOLDINGS',
+        sfAccountName: 'Brokerage',
+        orgName: 'Bank B',
+      },
+    ]);
+  });
+
   it('lists mappings the Bridge no longer returns and unmaps them', async () => {
     const host = createMockHost();
     const onChange = vi.fn();
